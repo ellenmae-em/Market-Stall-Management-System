@@ -406,13 +406,34 @@ class _LoginPageState extends State<LoginPage> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              'ADMIN SIGN IN',
-              style: TextStyle(
-                color: Color(0xFFC2410C),
-                fontWeight: FontWeight.bold,
-                letterSpacing: 1.4,
-                fontSize: 11,
+            Container(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 14,
+                vertical: 8,
+              ),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFFEBD9),
+                borderRadius: BorderRadius.circular(30),
+              ),
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.admin_panel_settings_outlined,
+                    color: Color(0xFFC2410C),
+                    size: 20,
+                  ),
+                  SizedBox(width: 8),
+                  Text(
+                    'ADMIN SIGN IN',
+                    style: TextStyle(
+                      color: Color(0xFFC2410C),
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 1.2,
+                      fontSize: 16,
+                    ),
+                  ),
+                ],
               ),
             ),
             const SizedBox(height: 10),
@@ -494,7 +515,7 @@ class _LoginPageState extends State<LoginPage> {
                       return null;
                     },
                   ),
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 14),
                   Row(
                     children: [
                       SizedBox(

@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -140,6 +143,229 @@ class _AdminVendorApplicationsPageState
     );
   }
 
+  // Full-size view of a photo. Zoom is only available here.
+  void _openPhoto(String label, Uint8List bytes) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: Colors.black,
+        insetPadding: const EdgeInsets.all(16),
+        child: SizedBox(
+          width: MediaQuery.of(ctx).size.width,
+          height: MediaQuery.of(ctx).size.height * 0.85,
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: InteractiveViewer(
+                  maxScale: 5,
+                  child: Image.memory(bytes, fit: BoxFit.contain),
+                ),
+              ),
+              Positioned(
+                top: 8,
+                right: 8,
+                child: IconButton.filled(
+                  tooltip: 'Close $label',
+                  onPressed: () => Navigator.pop(ctx),
+                  icon: const Icon(Icons.close_rounded),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // One verification photo (ID or permit) decoded from base64.
+  Widget _docImage(String label, dynamic encoded) {
+    Widget body;
+
+    if (encoded is String && encoded.isNotEmpty) {
+      try {
+        final bytes = base64Decode(encoded);
+        // No zoom here, so scrolling only scrolls. Click to enlarge.
+        body = GestureDetector(
+          onTap: () => _openPhoto(label, bytes),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(12),
+            child: Container(
+              height: 280,
+              width: double.infinity,
+              color: Colors.black12,
+              child: Image.memory(
+                bytes,
+                fit: BoxFit.contain,
+                errorBuilder: (_, __, ___) => const Center(
+                  child: Text('Could not display this photo.'),
+                ),
+              ),
+            ),
+          ),
+        );
+      } catch (_) {
+        body = const Text(
+          'Could not read this photo.',
+          style: TextStyle(color: _red),
+        );
+      }
+    } else {
+      body = const Text(
+        'Not uploaded',
+        style: TextStyle(color: _muted),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: const TextStyle(
+            fontWeight: FontWeight.w800,
+            color: _ink,
+          ),
+        ),
+        const SizedBox(height: 8),
+        body,
+        const SizedBox(height: 18),
+      ],
+    );
+  }
+
+  // Shows the vendor's ID and business permit photos to the admin.
+  Future<void> _showDocuments(String uid, String name) async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: _cream,
+        insetPadding: const EdgeInsets.all(16),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: 520,
+            maxHeight: MediaQuery.of(ctx).size.height * 0.85,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 12, 8, 0),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '$name - documents',
+                        style: const TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w800,
+                          color: _ink,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Close',
+                      onPressed: () => Navigator.pop(ctx),
+                      icon: const Icon(Icons.close_rounded,
+                          color: _charcoal),
+                    ),
+                  ],
+                ),
+              ),
+              Flexible(
+                child: FutureBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+                  future: FirebaseFirestore.instance
+                      .collection('vendor_documents')
+                      .doc(uid)
+                      .get(),
+                  builder: (context, snap) {
+                    if (snap.connectionState == ConnectionState.waiting) {
+                      return const Padding(
+                        padding: EdgeInsets.all(40),
+                        child: Center(
+                          child:
+                              CircularProgressIndicator(color: _orange),
+                        ),
+                      );
+                    }
+
+                    if (snap.hasError) {
+                      return const Padding(
+                        padding: EdgeInsets.all(24),
+                        child: Text(
+                          'Could not load the documents. Check your Firestore rules.',
+                          style: TextStyle(color: _red),
+                        ),
+                      );
+                    }
+
+                    final data = snap.data?.data();
+
+                    if (data == null) {
+                      return const Padding(
+                        padding: EdgeInsets.all(24),
+                        child: Text(
+                          'This vendor did not upload any documents.',
+                          style: TextStyle(color: _muted),
+                        ),
+                      );
+                    }
+
+                    return SingleChildScrollView(
+                      padding: const EdgeInsets.fromLTRB(20, 12, 20, 8),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _docImage('Valid ID', data['idPhoto']),
+                          _docImage(
+                              'Business permit', data['permitPhoto']),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // Shows the vendor's profile picture, or the first letter if none.
+  Widget _avatar(String name, dynamic encoded) {
+    Uint8List? bytes;
+    if (encoded is String && encoded.isNotEmpty) {
+      try {
+        bytes = base64Decode(encoded);
+      } catch (_) {
+        bytes = null;
+      }
+    }
+
+    final avatar = CircleAvatar(
+      radius: 24,
+      backgroundColor: _creamDeep,
+      backgroundImage: bytes == null ? null : MemoryImage(bytes),
+      child: bytes == null
+          ? Text(
+              name.isEmpty ? '?' : name[0].toUpperCase(),
+              style: const TextStyle(
+                color: _orangeDark,
+                fontWeight: FontWeight.bold,
+              ),
+            )
+          : null,
+    );
+
+    if (bytes == null) return avatar;
+
+    final photo = bytes;
+    return GestureDetector(
+      onTap: () => _openPhoto('profile picture', photo),
+      child: avatar,
+    );
+  }
+
   Widget _vendorCard(QueryDocumentSnapshot<Map<String, dynamic>> doc) {
     final d = doc.data();
     final status = _statusOf(d);
@@ -163,16 +389,7 @@ class _AdminVendorApplicationsPageState
         children: [
           Row(
             children: [
-              CircleAvatar(
-                backgroundColor: _creamDeep,
-                child: Text(
-                  fullName.isEmpty ? '?' : fullName[0].toUpperCase(),
-                  style: const TextStyle(
-                    color: _orangeDark,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-              ),
+              _avatar(fullName, d['photoBase64']),
               const SizedBox(width: 10),
               Expanded(
                 child: Text(
@@ -207,6 +424,10 @@ class _AdminVendorApplicationsPageState
           _info('Address', (d['address'] ?? '').toString()),
           _info('Business', (d['businessName'] ?? '').toString()),
           _info('Type', (d['businessType'] ?? '').toString()),
+          _info('ID photo',
+              d['hasIdPhoto'] == true ? 'Uploaded' : 'Not uploaded'),
+          _info('Permit',
+              d['hasPermitPhoto'] == true ? 'Uploaded' : 'Not uploaded'),
           if (createdText.isNotEmpty) _info('Registered', createdText),
           if ((d['statusReason'] ?? '').toString().isNotEmpty)
             _info('Reason', d['statusReason'].toString()),
@@ -215,6 +436,12 @@ class _AdminVendorApplicationsPageState
             spacing: 8,
             runSpacing: 8,
             children: [
+              OutlinedButton.icon(
+                onPressed: () => _showDocuments(doc.id, fullName),
+                icon: const Icon(Icons.badge_outlined, size: 18),
+                label: const Text('View ID & Permit'),
+                style: OutlinedButton.styleFrom(foregroundColor: _charcoal),
+              ),
               if (status != 'approved')
                 ElevatedButton(
                   onPressed: () => _setStatus(doc.reference, 'approved'),

@@ -109,7 +109,7 @@ class MarketApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       navigatorKey: rootNavigatorKey,
-      title: 'Market - Stall Management',
+      title: 'MarketStall',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,
@@ -139,6 +139,11 @@ class AuthGate extends StatefulWidget {
 class _AuthGateState extends State<AuthGate> {
   String? cachedUid;
   Future<Widget>? destinationFuture;
+
+  // Created ONCE. If this were created inside build(), every rebuild
+  // (such as a failed login) would restart the stream, flash the loading
+  // screen, and reset the login page.
+  final Stream<User?> authStream = FirebaseAuth.instance.authStateChanges();
 
   // ============================================================
   // CHECK USER ROLE + VENDOR APPROVAL STATUS
@@ -411,7 +416,7 @@ class _AuthGateState extends State<AuthGate> {
       valueListenable: adminLoginInProgress,
       builder: (context, checkingAdminLogin, child) {
         return StreamBuilder<User?>(
-          stream: FirebaseAuth.instance.authStateChanges(),
+          stream: authStream,
           builder: (context, snapshot) {
             // Admin login is still being processed.
             if (checkingAdminLogin) {

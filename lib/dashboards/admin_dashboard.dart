@@ -46,10 +46,11 @@ class _Request {
     this.status = 'Waiting for Admin',
     this.note = '',
     this.rejectReason = '',
+    this.products = '',
   });
 
   String id, vendorName, email, business, businessType, stallId, date;
-  String status, note, rejectReason;
+  String status, note, rejectReason, products;
 }
 
 // Default market layout: 15 stalls in 3 sections.
@@ -294,6 +295,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
           status: status,
           note: (d['note'] ?? '').toString(),
           rejectReason: (d['rejectReason'] ?? '').toString(),
+          products: (d['products'] ?? '').toString(),
         );
       }).toList();
       loaded.sort((a, b) => b.date.compareTo(a.date));
@@ -508,14 +510,6 @@ class _AdminDashboardState extends State<AdminDashboard> {
             ),
             actions: [
               _adminBell(),
-              IconButton(
-                tooltip: 'Log out',
-                onPressed: _logout,
-                icon: const Icon(
-                  Icons.logout_rounded,
-                  color: _charcoal,
-                ),
-              ),
               const SizedBox(width: 8),
             ],
           ),
@@ -1115,26 +1109,15 @@ class _AdminDashboardState extends State<AdminDashboard> {
                 ),
               ),
               const SizedBox(height: 7),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      title,
-                      style: TextStyle(
-                        fontSize: wide ? 40 : 30,
-                        height: 1.1,
-                        letterSpacing: -1,
-                        fontWeight: FontWeight.w800,
-                        color: _ink,
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: 'Close page and return to Dashboard',
-                    onPressed: () => _go(0),
-                    icon: const Icon(Icons.close_rounded, color: _charcoal),
-                  ),
-                ],
+              Text(
+                title,
+                style: TextStyle(
+                  fontSize: wide ? 40 : 30,
+                  height: 1.1,
+                  letterSpacing: -1,
+                  fontWeight: FontWeight.w800,
+                  color: _ink,
+                ),
               ),
               const SizedBox(height: 10),
               Text(
@@ -2620,12 +2603,13 @@ class _AdminDashboardState extends State<AdminDashboard> {
     showModalBottomSheet(
       context: context,
       backgroundColor: _cream,
+      isScrollControlled: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(
           top: Radius.circular(22),
         ),
       ),
-      builder: (ctx) => Padding(
+      builder: (ctx) => SingleChildScrollView(
         padding: const EdgeInsets.all(22),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -2637,6 +2621,10 @@ class _AdminDashboardState extends State<AdminDashboard> {
             _detail('Email', r.email),
             _detail('Business', r.business),
             _detail('Business type', r.businessType),
+            _detail(
+              'Products',
+              r.products.isEmpty ? 'Not provided' : r.products,
+            ),
             _detail('Requested stall', r.stallId),
             _detail('Request date', r.date),
             _detail(
@@ -2706,6 +2694,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
         'status': 'Taken',
         'vendorUid': vendorUid,
         'vendorName': r.vendorName,
+        'rentStart': Timestamp.now(), // billing day starts here
         'pendingVendorUid': FieldValue.delete(),
         'pendingVendorName': FieldValue.delete(),
         'pendingRequestId': FieldValue.delete(),
@@ -2733,7 +2722,14 @@ class _AdminDashboardState extends State<AdminDashboard> {
       }
 
       await batch.commit();
-      _toast('Stall ${r.stallId} approved and assigned.');
+
+      // Create the first rent payment, due one month from today.
+      try {
+        await ensureStallPayment(r.stallId);
+        _toast('Stall ${r.stallId} approved and assigned.');
+      } catch (e) {
+        _toast('Stall approved. Open Payments to create the first bill.');
+      }
     } catch (e) {
       _toast('Could not approve this request. Please try again.');
     }

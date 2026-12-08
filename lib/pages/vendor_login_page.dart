@@ -141,7 +141,20 @@ class _VendorLoginPageState extends State<VendorLoginPage> {
         return;
       }
 
-      // 6. Successful vendor login.
+      // 6. New accounts must verify their email first.
+      //    (Older vendors have no flag, so they can still sign in.)
+      if (doc.data()?['emailVerificationRequired'] == true) {
+        await user.reload();
+        final fresh = FirebaseAuth.instance.currentUser;
+
+        if (fresh != null && !fresh.emailVerified) {
+          if (mounted) await askToVerifyEmail(fresh);
+          await FirebaseAuth.instance.signOut();
+          return;
+        }
+      }
+
+      // 7. Successful vendor login.
       await saveRememberedEmail();
 
       // Pop this page. AuthGate will open VendorDashboard.
@@ -194,8 +207,192 @@ class _VendorLoginPageState extends State<VendorLoginPage> {
   }
 
   // ============================================================
+  // EMAIL NOT VERIFIED YET
+  // ============================================================
+
+  Future<void> askToVerifyEmail(User user) async {
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(18),
+        ),
+        title: const Row(
+          children: [
+            Icon(Icons.mark_email_unread_outlined, color: _orange),
+            SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Verify your email',
+                style: TextStyle(fontSize: 19, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ],
+        ),
+        content: Text(
+          'Please open the verification link we sent to ${user.email}, '
+          'then sign in again. Check your Spam folder too.',
+          style: const TextStyle(fontSize: 14, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              try {
+                await user.sendEmailVerification();
+                showMessage('Verification email sent again.');
+              } on FirebaseAuthException catch (e) {
+                showMessage(
+                  e.code == 'too-many-requests'
+                      ? 'Please wait a few minutes before trying again.'
+                      : 'Unable to send the email. Please try again.',
+                );
+              }
+            },
+            style: TextButton.styleFrom(foregroundColor: _orange),
+            child: const Text('Resend email'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: _orange,
+              foregroundColor: Colors.white,
+            ),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ============================================================
   // MESSAGE
   // ============================================================
+
+  // ============================================================
+  // FORGOT PASSWORD
+  // ============================================================
+
+  Future<void> forgotPassword() async {
+    // Not disposed on purpose: the dialog is still animating closed.
+    final resetEmail = TextEditingController(text: email.text.trim());
+
+    final sent = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        var sending = false;
+        String? error;
+
+        return StatefulBuilder(
+          builder: (context, setDialog) {
+            return AlertDialog(
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18),
+              ),
+              title: const Text(
+                'Reset your password',
+                style: TextStyle(fontSize: 19, fontWeight: FontWeight.bold),
+              ),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Enter your email and we will send you a link to '
+                    'choose a new password.',
+                    style: TextStyle(fontSize: 13, height: 1.4),
+                  ),
+                  const SizedBox(height: 14),
+                  TextField(
+                    controller: resetEmail,
+                    enabled: !sending,
+                    keyboardType: TextInputType.emailAddress,
+                    decoration: InputDecoration(
+                      labelText: 'Email',
+                      errorText: error,
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed:
+                      sending ? null : () => Navigator.pop(dialogContext, false),
+                  child: const Text('Cancel'),
+                ),
+                ElevatedButton(
+                  onPressed: sending
+                      ? null
+                      : () async {
+                          final value = resetEmail.text.trim();
+
+                          if (!RegExp(r'^[^@]+@[^@]+\.[^@]+$')
+                              .hasMatch(value)) {
+                            setDialog(() => error = 'Enter a valid email.');
+                            return;
+                          }
+
+                          setDialog(() {
+                            sending = true;
+                            error = null;
+                          });
+
+                          try {
+                            await FirebaseAuth.instance
+                                .sendPasswordResetEmail(email: value);
+
+                            if (dialogContext.mounted) {
+                              Navigator.pop(dialogContext, true);
+                            }
+                          } on FirebaseAuthException catch (e) {
+                            // Same answer whether or not the email exists.
+                            if (e.code == 'user-not-found') {
+                              if (dialogContext.mounted) {
+                                Navigator.pop(dialogContext, true);
+                              }
+                              return;
+                            }
+
+                            setDialog(() {
+                              sending = false;
+                              error = e.code == 'too-many-requests'
+                                  ? 'Too many attempts. Try again later.'
+                                  : e.code == 'network-request-failed'
+                                      ? 'Network error. Check your internet.'
+                                      : 'Unable to send the email. Try again.';
+                            });
+                          }
+                        },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: _orange,
+                    foregroundColor: Colors.white,
+                  ),
+                  child: sending
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Text('Send link'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+
+    if (sent == true) {
+      showMessage(
+        'If this email is registered, a reset link was sent. '
+        'Check your Spam folder too.',
+      );
+    }
+  }
 
   void showMessage(String message) {
     if (!mounted) return;
@@ -394,13 +591,34 @@ class _VendorLoginPageState extends State<VendorLoginPage> {
                   welcomeCard(),
                   const SizedBox(height: 30),
 
-                  const Text(
-                    'VENDOR SIGN IN',
-                    style: TextStyle(
-                      color: Color(0xFFC2410C),
-                      fontWeight: FontWeight.bold,
-                      letterSpacing: 1.4,
-                      fontSize: 11,
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFFEBD9),
+                      borderRadius: BorderRadius.circular(30),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.storefront_outlined,
+                          color: Color(0xFFC2410C),
+                          size: 20,
+                        ),
+                        SizedBox(width: 8),
+                        Text(
+                          'VENDOR SIGN IN',
+                          style: TextStyle(
+                            color: Color(0xFFC2410C),
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 1.2,
+                            fontSize: 16,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                   const SizedBox(height: 10),
@@ -482,7 +700,23 @@ class _VendorLoginPageState extends State<VendorLoginPage> {
                             if (!loading) login();
                           },
                         ),
-                        const SizedBox(height: 10),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: TextButton(
+                            onPressed: loading ? null : forgotPassword,
+                            style: TextButton.styleFrom(
+                              foregroundColor: const Color(0xFFC2410C),
+                              padding: EdgeInsets.zero,
+                              minimumSize: const Size(0, 32),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            child: const Text(
+                              'Forgot password?',
+                              style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 6),
 
                         // REMEMBER ME
                         Row(

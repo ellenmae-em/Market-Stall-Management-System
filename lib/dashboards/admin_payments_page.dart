@@ -14,6 +14,178 @@ const Color marketGreen = Color(0xFF287A5B);
 const Color marketRed = Color(0xFFC94F49);
 
 // ============================================================
+// AUTOMATIC RENT PAYMENTS
+// ============================================================
+//
+// - Only ONE unpaid payment at a time for each assigned stall.
+// - The first payment is due ONE MONTH after the stall is approved
+//   (approved Dec 5 -> due Jan 5).
+// - When it is paid, next month's payment is created on the same
+//   day of the month (Jan 5 -> Feb 5 -> Mar 5).
+// Calling this more than once never creates duplicates.
+
+Future<void> ensureStallPayment(String stallId) async {
+  final db = FirebaseFirestore.instance;
+
+  final stall = (await db.collection('stalls').doc(stallId).get()).data();
+  if (stall == null) return;
+
+  final vendorUid = (stall['vendorUid'] ?? '').toString();
+  final amount = (stall['price'] as num?)?.toDouble() ?? 0;
+  if (vendorUid.isEmpty || amount <= 0) return; // vendor moved out
+
+  DateTime dateOnly(DateTime d) => DateTime(d.year, d.month, d.day);
+
+  // Set when the admin approves the stall request.
+  final startValue = stall['rentStart'];
+  final DateTime? rentStart =
+      startValue is Timestamp ? dateOnly(startValue.toDate()) : null;
+
+  final snap = await db
+      .collection('payments')
+      .where('vendorUid', isEqualTo: vendorUid)
+      .get();
+
+  // This vendor's payments for this stall since it was assigned.
+  final mine = snap.docs.where((doc) {
+    final d = doc.data();
+    if ((d['stallId'] ?? '').toString() != stallId) return false;
+    if ((d['status'] ?? '').toString().toLowerCase() == 'voided') {
+      return false;
+    }
+    final due = d['dueDate'];
+    if (rentStart != null && due is Timestamp) {
+      return !dateOnly(due.toDate()).isBefore(rentStart);
+    }
+    return true;
+  }).toList();
+
+  // Corrects a first bill that was made due on the approval day itself:
+  // it is cancelled here and re-created one month later.
+  if (rentStart != null) {
+    for (final doc in [...mine]) {
+      final d = doc.data();
+      final due = d['dueDate'];
+      if ((d['status'] ?? '').toString().toLowerCase() == 'unpaid' &&
+          d['autoCreatedBy'] != null &&
+          (d['autoCreatedFrom'] ?? '').toString().isEmpty &&
+          due is Timestamp &&
+          dateOnly(due.toDate()) == rentStart) {
+        await doc.reference.update({'status': 'Voided'});
+        mine.remove(doc);
+      }
+    }
+  }
+
+  // Something is still unpaid: do not show another payment yet.
+  final hasUnpaid = mine.any(
+    (doc) =>
+        (doc.data()['status'] ?? '').toString().toLowerCase() != 'paid',
+  );
+  if (hasUnpaid) return;
+
+  int year;
+  int month;
+  int billingDay;
+  var previousId = '';
+
+  if (mine.isEmpty) {
+    // First payment: one month after the stall was approved.
+    final start = rentStart ?? dateOnly(DateTime.now());
+    final first = DateTime(start.year, start.month + 1);
+    year = first.year;
+    month = first.month;
+    billingDay = start.day;
+  } else {
+    // Next payment: one month after the latest paid one.
+    mine.sort((a, b) => (a.data()['month'] ?? '')
+        .toString()
+        .compareTo((b.data()['month'] ?? '').toString()));
+
+    final latest = mine.last;
+    final data = latest.data();
+    final parts = (data['month'] ?? '').toString().split('-');
+    if (parts.length != 2) return;
+
+    final next = DateTime(int.parse(parts[0]), int.parse(parts[1]) + 1);
+    year = next.year;
+    month = next.month;
+    previousId = latest.id;
+
+    final due = data['dueDate'];
+    billingDay = rentStart?.day ??
+        (data['billingDay'] as num?)?.toInt() ??
+        (due is Timestamp ? due.toDate().day : DateTime.now().day);
+  }
+
+  final user = (await db.collection('users').doc(vendorUid).get()).data() ?? {};
+
+  for (var attempt = 0; attempt < 24; attempt++) {
+    final monthStart = DateTime(year, month + attempt);
+    final monthKey = DateFormat('yyyy-MM').format(monthStart);
+
+    // Short months: a 31st billing day becomes the last day of the month.
+    final lastDay = DateTime(monthStart.year, monthStart.month + 1, 0).day;
+    final dueDate = DateTime(
+      monthStart.year,
+      monthStart.month,
+      billingDay > lastDay ? lastDay : billingDay,
+    );
+
+    // The second ID is used only if a previous vendor of this stall
+    // already has a payment for the same month.
+    for (final id in [
+      '${stallId}_$monthKey',
+      '${stallId}_${monthKey}_$vendorUid',
+    ]) {
+      final ref = db.collection('payments').doc(id);
+
+      final result = await db.runTransaction<String>((tx) async {
+        final existing = await tx.get(ref);
+
+        if (existing.exists) {
+          final d = existing.data() ?? {};
+          final status = (d['status'] ?? '').toString().toLowerCase();
+
+          if (status != 'voided') {
+            if ((d['vendorUid'] ?? '').toString() != vendorUid) {
+              return 'otherVendor';
+            }
+            return status == 'paid' ? 'nextMonth' : 'done';
+          }
+        }
+
+        tx.set(ref, {
+          'vendorUid': vendorUid,
+          'vendorName':
+              (user['fullName'] ?? stall['vendorName'] ?? 'Vendor').toString(),
+          'businessName': (user['businessName'] ?? '').toString(),
+          'stallId': stallId,
+          'month': monthKey,
+          'amount': amount,
+          'status': 'Unpaid',
+          'dueDate': Timestamp.fromDate(dueDate),
+          'billingDay': billingDay,
+          'createdAt': FieldValue.serverTimestamp(),
+          'paidAt': null,
+          'method': '',
+          'reference': '',
+          'reminderCount': 0,
+          'lastReminderAt': null,
+          'markedPaidBy': null,
+          'autoCreatedBy': FirebaseAuth.instance.currentUser?.uid,
+          'autoCreatedFrom': previousId,
+        });
+        return 'done';
+      });
+
+      if (result == 'done') return;
+      if (result == 'nextMonth') break;
+    }
+  }
+}
+
+// ============================================================
 // ADMIN PAYMENTS PAGE
 // ============================================================
 
@@ -26,15 +198,6 @@ class AdminPaymentsPage extends StatefulWidget {
 
 class _AdminPaymentsPageState extends State<AdminPaymentsPage> {
   final FirebaseFirestore _db = FirebaseFirestore.instance;
-
-  bool _loading = false;
-
-  // Starts on the current month (e.g. "2026-12").
-  String _selectedMonth = DateFormat('yyyy-MM').format(DateTime.now());
-
-  // Day of the month that rent is due for automatically created payments.
-  // Change this number if your rent is due on a different day.
-  static const int _defaultDueDay = 5;
 
   // Payment History filter: All, Unpaid, Paid, Overdue
   String _filter = 'All';
@@ -49,9 +212,9 @@ class _AdminPaymentsPageState extends State<AdminPaymentsPage> {
   @override
   void initState() {
     super.initState();
-    // Every time the admin opens Payments, make sure every assigned
-    // stall has a payment record for the current month.
-    _ensureMonthlyPayments(DateFormat('yyyy-MM').format(DateTime.now()));
+    // Creates any payment that is missing, for example for vendors who
+    // already had a stall before this update.
+    _syncPayments();
   }
 
   // ==========================================================
@@ -90,7 +253,7 @@ class _AdminPaymentsPageState extends State<AdminPaymentsPage> {
       case 'Overdue':
         return _isOverdue(payment);
       default:
-        return true;
+        return status != 'voided';
     }
   }
 
@@ -112,1027 +275,21 @@ class _AdminPaymentsPageState extends State<AdminPaymentsPage> {
   }
 
   // ==========================================================
-  // LOAD VENDORS (EACH WITH THEIR OWN ASSIGNED STALLS)
-  // ==========================================================
-  //
-  // Returns:
-  // [
-  //   {
-  //     'vendorUid': ...,
-  //     'vendorName': ...,
-  //     'businessName': ...,
-  //     'stalls': [ {'stallId', 'stallType', 'amount'}, ... ],
-  //   },
-  // ]
-  //
-  // Only vendors that have at least one assigned stall are listed.
-  // Users are fetched once per vendor (not once per stall).
-
-  Future<List<Map<String, dynamic>>> _loadVendors() async {
-    final stallSnapshot = await _db.collection('stalls').get();
-
-    final Map<String, List<Map<String, dynamic>>> stallsByVendor = {};
-    final Map<String, String> fallbackNames = {};
-
-    for (final stallDoc in stallSnapshot.docs) {
-      final stall = stallDoc.data();
-
-      final vendorUid = (stall['vendorUid'] ?? '').toString();
-      if (vendorUid.isEmpty) continue;
-
-      fallbackNames[vendorUid] = (stall['vendorName'] ?? '').toString();
-
-      stallsByVendor.putIfAbsent(vendorUid, () => []).add({
-        'stallId': stallDoc.id,
-        'stallType': (stall['type'] ?? stall['stallType'] ?? 'Market Stall')
-            .toString(),
-        'amount': (stall['price'] as num?)?.toDouble() ?? 0.0,
-      });
-    }
-
-    final vendorUids = stallsByVendor.keys.toList();
-
-    final userDocs = await Future.wait(
-      vendorUids.map((uid) => _db.collection('users').doc(uid).get()),
-    );
-
-    final List<Map<String, dynamic>> vendors = [];
-
-    for (var i = 0; i < vendorUids.length; i++) {
-      final uid = vendorUids[i];
-      final user = userDocs[i].data() ?? {};
-
-      final fallback = fallbackNames[uid] ?? '';
-
-      final vendorName = (user['fullName'] ??
-              user['name'] ??
-              (fallback.isNotEmpty ? fallback : null) ??
-              'Unknown Vendor')
-          .toString();
-
-      final stalls = stallsByVendor[uid]!
-        ..sort((a, b) =>
-            a['stallId'].toString().compareTo(b['stallId'].toString()));
-
-      vendors.add({
-        'vendorUid': uid,
-        'vendorName': vendorName,
-        'businessName': (user['businessName'] ?? '').toString(),
-        'stalls': stalls,
-      });
-    }
-
-    vendors.sort((a, b) => a['vendorName']
-        .toString()
-        .toLowerCase()
-        .compareTo(b['vendorName'].toString().toLowerCase()));
-
-    return vendors;
-  }
-
-  // ==========================================================
-  // PAYMENTS THAT ALREADY EXIST FOR A MONTH (ignores voided ones)
+  // CHECK EVERY ASSIGNED STALL FOR A MISSING PAYMENT
   // ==========================================================
 
-  Future<Set<String>> _existingPaymentIds(String month) async {
-    final snap = await _db
-        .collection('payments')
-        .where('month', isEqualTo: month)
-        .get();
-
-    return snap.docs
-        .where((d) =>
-            (d.data()['status'] ?? '').toString().toLowerCase() != 'voided')
-        .map((d) => d.id)
-        .toSet();
-  }
-
-  // ==========================================================
-  // AUTO-CREATE MONTHLY PAYMENTS
-  //   Runs when the Payments page opens. Creates an Unpaid record
-  //   (stallId_month) for every assigned stall that does not have
-  //   one yet for [month]. Existing records are never changed.
-  // ==========================================================
-
-  Future<void> _ensureMonthlyPayments(String month) async {
+  Future<void> _syncPayments() async {
     try {
-      final admin = await _requireAdmin('create payments');
-      final vendors = await _loadVendors();
+      await _requireAdmin('create payments');
+      final stalls = await _db.collection('stalls').get();
 
-      // Include VOIDED records too, so a payment the admin voided
-      // is never brought back automatically.
-      final snap = await _db
-          .collection('payments')
-          .where('month', isEqualTo: month)
-          .get();
-      final existingIds = snap.docs.map((d) => d.id).toSet();
-
-      final p = month.split('-');
-      final dueDate =
-          DateTime(int.parse(p[0]), int.parse(p[1]), _defaultDueDay);
-
-      final batch = _db.batch();
-      var created = 0;
-
-      for (final v in vendors) {
-        for (final s in (v['stalls'] as List)) {
-          final stallId = (s as Map)['stallId'].toString();
-          final amount = (s['amount'] as num).toDouble();
-          final id = '${stallId}_$month';
-
-          if (amount <= 0 || existingIds.contains(id)) continue;
-
-          batch.set(_db.collection('payments').doc(id), {
-            'vendorUid': v['vendorUid'],
-            'vendorName': v['vendorName'],
-            'businessName': v['businessName'],
-            'stallId': stallId,
-            'month': month,
-            'amount': amount,
-            'status': 'Unpaid',
-            'dueDate': Timestamp.fromDate(dueDate),
-            'createdAt': FieldValue.serverTimestamp(),
-            'paidAt': null,
-            'method': '',
-            'reference': '',
-            'reminderCount': 0,
-            'lastReminderAt': null,
-            'markedPaidBy': null,
-            'autoCreatedBy': admin.uid,
-          });
-          created++;
-        }
+      for (final doc in stalls.docs) {
+        if ((doc.data()['vendorUid'] ?? '').toString().isEmpty) continue;
+        await ensureStallPayment(doc.id);
       }
-
-      if (created > 0) await batch.commit();
-    } catch (_) {
-      // Silent: the admin can still use "Create Monthly Rent".
-    }
-  }
-
-  // ==========================================================
-  // CREATE MONTHLY RENT DIALOG
-  //   Step 0: choose vendor  -> Next
-  //   Step 1: choose one of that vendor's stalls + month -> Create
-  // ==========================================================
-
-  Future<void> _showCreateRentDialog() async {
-    setState(() => _loading = true);
-
-    try {
-      final vendors = await _loadVendors();
-
-      if (!mounted) return;
-
-      setState(() => _loading = false);
-
-      if (vendors.isEmpty) {
-        _showMessage('No vendors with assigned stalls were found.',
-            error: true);
-        return;
-      }
-
-      int step = 0;
-      bool creating = false;
-      // Always start on the current month so it is always in the dropdown.
-      String dialogMonth = DateFormat('yyyy-MM').format(DateTime.now());
-      String? selectedVendorUid;
-      String? selectedStallId;
-      DateTime? dialogDueDate; // chosen by the admin, no default
-      bool checking = false;
-      Set<String> existingIds = await _existingPaymentIds(dialogMonth);
-
-      if (!mounted) return;
-
-      await showDialog(
-        context: context,
-        barrierDismissible: false,
-        builder: (dialogContext) {
-          return StatefulBuilder(
-            builder: (context, dialogSetState) {
-              // Currently selected vendor (null on step 0 until tapped)
-              Map<String, dynamic>? vendor;
-              if (selectedVendorUid != null) {
-                vendor = vendors.firstWhere(
-                  (v) => v['vendorUid'] == selectedVendorUid,
-                );
-              }
-
-              final List<Map<String, dynamic>> vendorStalls = vendor == null
-                  ? []
-                  : List<Map<String, dynamic>>.from(vendor['stalls'] as List);
-
-              Map<String, dynamic>? selectedStall;
-              if (selectedStallId != null) {
-                for (final s in vendorStalls) {
-                  if (s['stallId'] == selectedStallId) selectedStall = s;
-                }
-              }
-
-              final parts = dialogMonth.split('-');
-              final monthDate =
-                  DateTime(int.parse(parts[0]), int.parse(parts[1]));
-
-              // A vendor is "done" when every stall already has a
-              // payment for the chosen month.
-              bool isDone(
-                Map<String, dynamic> v,
-                Set<String> ids,
-                String m,
-              ) =>
-                  (v['stalls'] as List).every(
-                    (s) => ids.contains('${(s as Map)['stallId']}_$m'),
-                  );
-
-              bool vendorDone(Map<String, dynamic> v) =>
-                  isDone(v, existingIds, dialogMonth);
-
-              Future<void> changeMonth(String value) async {
-                dialogSetState(() {
-                  dialogMonth = value;
-                  dialogDueDate = null;
-                  selectedStallId = null;
-                  checking = true;
-                });
-
-                Set<String> ids = <String>{};
-                try {
-                  ids = await _existingPaymentIds(value);
-                } catch (_) {}
-
-                if (!context.mounted) return;
-
-                dialogSetState(() {
-                  existingIds = ids;
-                  checking = false;
-
-                  if (selectedVendorUid != null) {
-                    final sel = vendors.firstWhere(
-                      (v) => v['vendorUid'] == selectedVendorUid,
-                    );
-                    if (isDone(sel, ids, value)) {
-                      selectedVendorUid = null;
-                      step = 0;
-                    }
-                  }
-                });
-              }
-
-              Widget monthDropdown() => Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      DropdownButtonFormField<String>(
-                        initialValue: dialogMonth,
-                        decoration: InputDecoration(
-                          labelText: 'Rent month',
-                          filled: true,
-                          fillColor: const Color(0xFFFFF8EF),
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 12,
-                          ),
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                        ),
-                        // The next 24 months, starting from the current month.
-                        items: List.generate(24, (index) {
-                          final now = DateTime.now();
-                          final date = DateTime(now.year, now.month + index, 1);
-                          final value = DateFormat('yyyy-MM').format(date);
-
-                          return DropdownMenuItem(
-                            value: value,
-                            child: Text(
-                              DateFormat('MMMM yyyy').format(date),
-                            ),
-                          );
-                        }),
-                        onChanged: (creating || checking)
-                            ? null
-                            : (value) {
-                                if (value != null && value != dialogMonth) {
-                                  changeMonth(value);
-                                }
-                              },
-                      ),
-                      if (checking)
-                        const Padding(
-                          padding: EdgeInsets.only(top: 6),
-                          child: LinearProgressIndicator(
-                            minHeight: 2,
-                            color: marketOrange,
-                          ),
-                        ),
-                    ],
-                  );
-
-              return Dialog(
-                backgroundColor: const Color(0xFFF8E6DE),
-                insetPadding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 20,
-                ),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(26),
-                ),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(
-                    maxWidth: 540,
-                    maxHeight: 720,
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.all(20),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        // BACK (left, step 2 only) + CLOSE X (top right)
-                        Row(
-                          children: [
-                            if (step == 1)
-                              IconButton(
-                                onPressed: creating
-                                    ? null
-                                    : () {
-                                        dialogSetState(() {
-                                          step = 0;
-                                          selectedStallId = null;
-                                        });
-                                      },
-                                icon: const Icon(
-                                  Icons.arrow_back,
-                                  size: 25,
-                                  color: marketDark,
-                                ),
-                                tooltip: 'Back',
-                                padding: EdgeInsets.zero,
-                                constraints: const BoxConstraints(),
-                              ),
-                            const Spacer(),
-                            IconButton(
-                              onPressed: creating
-                                  ? null
-                                  : () => Navigator.pop(dialogContext),
-                              icon: const Icon(
-                                Icons.close,
-                                size: 25,
-                                color: marketDark,
-                              ),
-                              tooltip: 'Close',
-                              padding: EdgeInsets.zero,
-                              constraints: const BoxConstraints(),
-                            ),
-                          ],
-                        ),
-
-                        const SizedBox(height: 8),
-
-                        const Text(
-                          'Create Monthly Rent',
-                          style: TextStyle(
-                            fontSize: 23,
-                            fontWeight: FontWeight.w500,
-                            color: Color(0xFF302923),
-                          ),
-                        ),
-
-                        const SizedBox(height: 8),
-
-                        Text(
-                          step == 0
-                              ? 'Step 1 of 2 • Select a vendor.'
-                              : 'Step 2 of 2 • Select a stall for ${vendor!['vendorName']}.',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: Colors.black54,
-                          ),
-                        ),
-
-                        const SizedBox(height: 16),
-
-                        // ======================================
-                        // STEP 0: VENDOR LIST
-                        // ======================================
-                        if (step == 0) ...[
-                          monthDropdown(),
-                          const SizedBox(height: 16),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              const Text(
-                                'Vendors',
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.bold,
-                                  color: marketDark,
-                                ),
-                              ),
-                              Text(
-                                '${vendors.length} total',
-                                style: const TextStyle(
-                                  fontSize: 12,
-                                  color: Colors.black54,
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 10),
-                          Flexible(
-                            child: ListView.separated(
-                              shrinkWrap: true,
-                              itemCount: vendors.length,
-                              separatorBuilder: (_, _) =>
-                                  const SizedBox(height: 9),
-                              itemBuilder: (context, index) {
-                                final v = vendors[index];
-                                final uid = v['vendorUid'].toString();
-                                final isSelected = uid == selectedVendorUid;
-                                final stallCount = (v['stalls'] as List).length;
-                                final businessName =
-                                    v['businessName'].toString();
-                                final done = vendorDone(v);
-
-                                return InkWell(
-                                  borderRadius: BorderRadius.circular(13),
-                                  onTap: (creating || checking || done)
-                                      ? null
-                                      : () => dialogSetState(() {
-                                            selectedVendorUid = uid;
-                                            selectedStallId = null;
-                                          }),
-                                  child: Container(
-                                    padding: const EdgeInsets.all(12),
-                                    decoration: BoxDecoration(
-                                      color: isSelected
-                                          ? const Color(0xFFFFF0DF)
-                                          : const Color(0xFFFFFAF2),
-                                      borderRadius: BorderRadius.circular(13),
-                                      border: Border.all(
-                                        color: isSelected
-                                            ? marketOrange
-                                            : const Color(0xFFEADDD2),
-                                        width: isSelected ? 1.6 : 1,
-                                      ),
-                                    ),
-                                    child: Row(
-                                      children: [
-                                        const Icon(
-                                          Icons.person,
-                                          color: marketOrange,
-                                          size: 22,
-                                        ),
-                                        const SizedBox(width: 12),
-                                        Expanded(
-                                          child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: [
-                                              Text(
-                                                v['vendorName'].toString(),
-                                                style: const TextStyle(
-                                                  fontWeight: FontWeight.bold,
-                                                  fontSize: 13,
-                                                  color: marketDark,
-                                                ),
-                                              ),
-                                              if (businessName.isNotEmpty)
-                                                Text(
-                                                  businessName,
-                                                  style: const TextStyle(
-                                                    fontSize: 11,
-                                                    color: Colors.black54,
-                                                  ),
-                                                ),
-                                              Text(
-                                                done
-                                                    ? 'Payment already created for ${DateFormat('MMMM yyyy').format(monthDate)}'
-                                                    : '$stallCount ${stallCount == 1 ? 'stall' : 'stalls'}',
-                                                style: TextStyle(
-                                                  fontSize: 11,
-                                                  color: done
-                                                      ? marketGreen
-                                                      : Colors.black54,
-                                                  fontWeight: done
-                                                      ? FontWeight.w600
-                                                      : FontWeight.normal,
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                        Icon(
-                                          done
-                                              ? Icons.check_circle
-                                              : (isSelected
-                                                  ? Icons.check_circle
-                                                  : Icons.circle_outlined),
-                                          color: done
-                                              ? marketGreen
-                                              : (isSelected
-                                                  ? marketOrange
-                                                  : Colors.black26),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                );
-                              },
-                            ),
-                          ),
-                          const SizedBox(height: 20),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.end,
-                            children: [
-                              TextButton(
-                                onPressed: () => Navigator.pop(dialogContext),
-                                child: const Text(
-                                  'Cancel',
-                                  style: TextStyle(color: marketOrange),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              ElevatedButton(
-                                onPressed: (selectedVendorUid == null || checking)
-                                    ? null
-                                    : () => dialogSetState(() {
-                                          step = 1;
-                                          selectedStallId = null;
-                                        }),
-                                style: ElevatedButton.styleFrom(
-                                  backgroundColor: marketOrange,
-                                  foregroundColor: Colors.white,
-                                  elevation: 0,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 22,
-                                    vertical: 13,
-                                  ),
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(30),
-                                  ),
-                                ),
-                                child: const Text(
-                                  'Next',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-
-                        // ======================================
-                        // STEP 1: THIS VENDOR'S STALLS ONLY
-                        // ======================================
-                        if (step == 1) ...[
-                          // RENT MONTH
-                          monthDropdown(),
-
-                          const SizedBox(height: 12),
-
-                          // DUE DATE (set by the admin)
-                          InkWell(
-                            borderRadius: BorderRadius.circular(30),
-                            onTap: creating
-                                ? null
-                                : () async {
-                                    final now = DateTime.now();
-                                    final today =
-                                        DateTime(now.year, now.month, now.day);
-                                    final monthStart = DateTime(
-                                      int.parse(parts[0]),
-                                      int.parse(parts[1]),
-                                      1,
-                                    );
-
-                                    var initial = dialogDueDate ?? monthStart;
-                                    if (initial.isBefore(today)) {
-                                      initial = today;
-                                    }
-
-                                    final picked = await showDatePicker(
-                                      context: context,
-                                      initialDate: initial,
-                                      firstDate: today,
-                                      lastDate: DateTime(2035, 12, 31),
-                                      helpText: 'Select due date',
-                                    );
-
-                                    if (picked != null) {
-                                      dialogSetState(() {
-                                        dialogDueDate = picked;
-                                      });
-                                    }
-                                  },
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 9,
-                              ),
-                              decoration: BoxDecoration(
-                                border:
-                                    Border.all(color: Colors.brown.shade300),
-                                borderRadius: BorderRadius.circular(30),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  const Icon(
-                                    Icons.calendar_month,
-                                    color: marketOrange,
-                                    size: 17,
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    dialogDueDate == null
-                                        ? 'Tap to set due date'
-                                        : 'Due date: ${DateFormat('dd MMMM yyyy').format(dialogDueDate!)}',
-                                    style: const TextStyle(
-                                      color: marketOrange,
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  const Icon(
-                                    Icons.edit,
-                                    color: marketOrange,
-                                    size: 14,
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-
-                          const SizedBox(height: 22),
-
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              Text(
-                                '${vendor!['vendorName']}\'s stalls',
-                                style: const TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.bold,
-                                  color: marketDark,
-                                ),
-                              ),
-                              Text(
-                                '${vendorStalls.length} total',
-                                style: const TextStyle(
-                                  fontSize: 12,
-                                  color: Colors.black54,
-                                ),
-                              ),
-                            ],
-                          ),
-
-                          const SizedBox(height: 10),
-
-                          Flexible(
-                            child: ListView.separated(
-                              shrinkWrap: true,
-                              itemCount: vendorStalls.length,
-                              separatorBuilder: (_, _) =>
-                                  const SizedBox(height: 9),
-                              itemBuilder: (context, index) {
-                                final stall = vendorStalls[index];
-                                final stallId = stall['stallId'].toString();
-                                final stallType = stall['stallType'].toString();
-                                final amount = stall['amount'] as double;
-                                final isSelected = stallId == selectedStallId;
-                                final created = existingIds
-                                    .contains('${stallId}_$dialogMonth');
-
-                                return InkWell(
-                                  borderRadius: BorderRadius.circular(13),
-                                  onTap: (creating || created)
-                                      ? null
-                                      : () => dialogSetState(() {
-                                            selectedStallId = stallId;
-                                          }),
-                                  child: Container(
-                                    padding: const EdgeInsets.all(12),
-                                    decoration: BoxDecoration(
-                                      color: isSelected
-                                          ? const Color(0xFFFFF0DF)
-                                          : const Color(0xFFFFFAF2),
-                                      borderRadius: BorderRadius.circular(13),
-                                      border: Border.all(
-                                        color: isSelected
-                                            ? marketOrange
-                                            : const Color(0xFFEADDD2),
-                                        width: isSelected ? 1.6 : 1,
-                                      ),
-                                    ),
-                                    child: Row(
-                                      children: [
-                                        Container(
-                                          width: 38,
-                                          height: 38,
-                                          decoration: BoxDecoration(
-                                            color: const Color(0xFFFFF0DF),
-                                            borderRadius:
-                                                BorderRadius.circular(10),
-                                          ),
-                                          child: const Icon(
-                                            Icons.storefront,
-                                            color: marketOrange,
-                                            size: 20,
-                                          ),
-                                        ),
-                                        const SizedBox(width: 12),
-                                        Expanded(
-                                          child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: [
-                                              Text(
-                                                'Stall $stallId',
-                                                style: const TextStyle(
-                                                  fontWeight: FontWeight.bold,
-                                                  fontSize: 13,
-                                                  color: marketDark,
-                                                ),
-                                              ),
-                                              Text(
-                                                created
-                                                    ? '$stallType • Payment already created'
-                                                    : stallType,
-                                                style: TextStyle(
-                                                  fontSize: 11,
-                                                  color: created
-                                                      ? marketGreen
-                                                      : Colors.black54,
-                                                  fontWeight: created
-                                                      ? FontWeight.w600
-                                                      : FontWeight.normal,
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                        const SizedBox(width: 8),
-                                        Text(
-                                          '₱${amount.toStringAsFixed(0)}',
-                                          style: const TextStyle(
-                                            color: marketOrange,
-                                            fontWeight: FontWeight.bold,
-                                            fontSize: 14,
-                                          ),
-                                        ),
-                                        const SizedBox(width: 8),
-                                        Icon(
-                                          created
-                                              ? Icons.check_circle
-                                              : (isSelected
-                                                  ? Icons.check_circle
-                                                  : Icons.circle_outlined),
-                                          color: created
-                                              ? marketGreen
-                                              : (isSelected
-                                                  ? marketOrange
-                                                  : Colors.black26),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                );
-                              },
-                            ),
-                          ),
-
-                          const SizedBox(height: 16),
-
-                          const Divider(color: Color(0xFFE3CFC3)),
-
-                          Text(
-                            selectedStall == null
-                                ? 'Select a stall to continue.'
-                                : '1 payment record will be created: ${selectedStall['stallId']}_$dialogMonth',
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w600,
-                              fontSize: 13,
-                              color: marketDark,
-                            ),
-                          ),
-
-                          if (selectedStall != null) ...[
-                            const SizedBox(height: 5),
-                            Text(
-                              'Amount: ₱${(selectedStall['amount'] as double).toStringAsFixed(0)} • ${DateFormat('MMMM yyyy').format(monthDate)}',
-                              style: const TextStyle(
-                                color: marketOrange,
-                                fontWeight: FontWeight.bold,
-                                fontSize: 16,
-                              ),
-                            ),
-                          ],
-
-                          const SizedBox(height: 20),
-
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.end,
-                            children: [
-                              TextButton(
-                                onPressed: creating
-                                    ? null
-                                    : () => Navigator.pop(dialogContext),
-                                child: const Text(
-                                  'Cancel',
-                                  style: TextStyle(color: marketOrange),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              ElevatedButton(
-                                onPressed: (creating ||
-                                        checking ||
-                                        selectedStall == null ||
-                                        dialogDueDate == null)
-                                    ? null
-                                    : () async {
-                                        // Copy values first so Dart keeps
-                                        // them non-null after the await.
-                                        final chosenVendor = vendor!;
-                                        final chosenStall = selectedStall!;
-                                        final chosenMonth = dialogMonth;
-                                        final chosenDueDate = dialogDueDate!;
-                                        final chosenStallId =
-                                            chosenStall['stallId'].toString();
-
-                                        dialogSetState(() {
-                                          creating = true;
-                                        });
-
-                                        try {
-                                          await _createPayment(
-                                            vendorUid: chosenVendor['vendorUid']
-                                                .toString(),
-                                            vendorName:
-                                                chosenVendor['vendorName']
-                                                    .toString(),
-                                            businessName:
-                                                chosenVendor['businessName']
-                                                    .toString(),
-                                            stallId: chosenStallId,
-                                            month: chosenMonth,
-                                            dueDate: chosenDueDate,
-                                          );
-
-                                          if (!mounted) return;
-
-                                          setState(() {
-                                            _selectedMonth = chosenMonth;
-                                          });
-
-                                          Navigator.pop(dialogContext);
-
-                                          _showMessage(
-                                            'Payment ${chosenStallId}_$chosenMonth created successfully!',
-                                          );
-                                        } catch (e) {
-                                          dialogSetState(() {
-                                            creating = false;
-                                          });
-
-                                          _showMessage(
-                                            e
-                                                .toString()
-                                                .replaceFirst(
-                                                    'Exception: ', ''),
-                                            error: true,
-                                          );
-                                        }
-                                      },
-                                style: ElevatedButton.styleFrom(
-                                  backgroundColor: marketOrange,
-                                  foregroundColor: Colors.white,
-                                  elevation: 0,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 22,
-                                    vertical: 13,
-                                  ),
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(30),
-                                  ),
-                                ),
-                                child: creating
-                                    ? const SizedBox(
-                                        width: 18,
-                                        height: 18,
-                                        child: CircularProgressIndicator(
-                                          strokeWidth: 2,
-                                          color: Colors.white,
-                                        ),
-                                      )
-                                    : const Text(
-                                        'Create Payment',
-                                        style: TextStyle(
-                                          fontWeight: FontWeight.bold,
-                                          fontSize: 12,
-                                        ),
-                                      ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-              );
-            },
-          );
-        },
-      );
     } catch (e) {
-      if (!mounted) return;
-
-      setState(() => _loading = false);
-
-      _showMessage(
-        'Unable to load vendors and stalls: $e',
-        error: true,
-      );
+      debugPrint('Automatic payments skipped: $e');
     }
-  }
-
-  // ==========================================================
-  // CREATE ONE PAYMENT DOCUMENT (e.g. A1_2026-12)
-  // ==========================================================
-
-  Future<void> _createPayment({
-    required String vendorUid,
-    required String vendorName,
-    required String businessName,
-    required String stallId,
-    required String month,
-    required DateTime dueDate, // chosen by the admin
-  }) async {
-    // Verify that the signed-in account is an admin.
-    await _requireAdmin('create payments');
-
-    // Re-read the stall so the amount and assignment are current.
-    final stallDoc = await _db.collection('stalls').doc(stallId).get();
-
-    if (!stallDoc.exists) {
-      throw Exception('Stall $stallId no longer exists.');
-    }
-
-    final stallData = stallDoc.data()!;
-
-    if ((stallData['vendorUid'] ?? '').toString() != vendorUid) {
-      throw Exception(
-        'Stall $stallId is no longer assigned to this vendor.',
-      );
-    }
-
-    final amount = (stallData['price'] as num?)?.toDouble() ?? 0;
-
-    if (amount <= 0) {
-      throw Exception('Invalid rental price for Stall $stallId.');
-    }
-
-    final paymentRef = _db.collection('payments').doc('${stallId}_$month');
-
-    // Transaction: check + write together so two taps / two admins
-    // can't create a duplicate.
-    await _db.runTransaction((tx) async {
-      final existing = await tx.get(paymentRef);
-
-      if (existing.exists) {
-        final existingStatus =
-            (existing.data()?['status'] ?? '').toString().toLowerCase();
-
-        if (existingStatus != 'voided') {
-          throw Exception(
-            'Payment for Stall $stallId for $month already exists.',
-          );
-        }
-      }
-
-      tx.set(paymentRef, {
-        'vendorUid': vendorUid,
-        'vendorName': vendorName,
-        'businessName': businessName,
-        'stallId': stallId,
-        'month': month,
-        'amount': amount,
-        'status': 'Unpaid',
-        'dueDate': Timestamp.fromDate(
-          DateTime(dueDate.year, dueDate.month, dueDate.day),
-        ),
-        'createdAt': FieldValue.serverTimestamp(),
-        'paidAt': null,
-        'method': '',
-        'reference': '',
-        'reminderCount': 0,
-        'lastReminderAt': null,
-        'markedPaidBy': null,
-      });
-    });
   }
 
   // ==========================================================
@@ -1269,12 +426,11 @@ class _AdminPaymentsPageState extends State<AdminPaymentsPage> {
                       onTap: saving
                           ? null
                           : () async {
-                              final now = DateTime.now();
                               final picked = await showDatePicker(
                                 context: context,
                                 initialDate: paidDate,
                                 firstDate: DateTime(2025, 1, 1),
-                                lastDate: DateTime(now.year, now.month, now.day),
+                                lastDate: DateTime(2027, 12, 31),
                                 helpText: 'Date paid',
                               );
 
@@ -1450,6 +606,16 @@ class _AdminPaymentsPageState extends State<AdminPaymentsPage> {
         });
       }
     });
+
+    // Show next month's payment right away.
+    try {
+      final paid = (await paymentRef.get()).data();
+      final stallId = (paid?['stallId'] ?? '').toString();
+      if (stallId.isNotEmpty) await ensureStallPayment(stallId);
+    } catch (e) {
+      // It will be created the next time the Payments page opens.
+      debugPrint('Next payment not created yet: $e');
+    }
   }
 
   // ==========================================================
@@ -1512,6 +678,20 @@ class _AdminPaymentsPageState extends State<AdminPaymentsPage> {
         'reference': '',
         'markedPaidBy': null,
       });
+
+      // Hide the next payment that was created by this one, so only
+      // one unpaid payment is shown.
+      final nextPayments = await _db
+          .collection('payments')
+          .where('autoCreatedFrom', isEqualTo: paymentId)
+          .get();
+
+      for (final doc in nextPayments.docs) {
+        final status = (doc.data()['status'] ?? '').toString().toLowerCase();
+        if (status == 'unpaid') {
+          await doc.reference.update({'status': 'Voided'});
+        }
+      }
 
       _showMessage('Payment changed back to unpaid.');
     } catch (e) {
@@ -1676,7 +856,7 @@ class _AdminPaymentsPageState extends State<AdminPaymentsPage> {
                     subtitle: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('Stall $stallId • $month'),
+                        Text('Stall $stallId • ${_monthLabel(month)}'),
                         if (dueDate != null)
                           Text(
                             isOverdue
@@ -1979,40 +1159,6 @@ class _AdminPaymentsPageState extends State<AdminPaymentsPage> {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        SizedBox(
-          width: double.infinity,
-          height: 54,
-          child: ElevatedButton.icon(
-            onPressed: _loading ? null : _showCreateRentDialog,
-            icon: _loading
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: Colors.white,
-                    ),
-                  )
-                : const Icon(Icons.add),
-            label: Text(
-              _loading ? 'Loading vendors...' : 'Create Monthly Rent',
-              style: const TextStyle(
-                fontWeight: FontWeight.bold,
-                fontSize: 15,
-              ),
-            ),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: marketOrange,
-              foregroundColor: Colors.white,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(13),
-              ),
-            ),
-          ),
-        ),
-
-        const SizedBox(height: 25),
-
         const Text(
           'Payment History',
           style: TextStyle(

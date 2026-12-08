@@ -202,22 +202,60 @@ class _MoveOutDialogState extends State<_MoveOutDialog> {
 class AdminMoveOutPage extends StatelessWidget {
   const AdminMoveOutPage({super.key});
 
-  Future<int> _unpaidCount(String vendorUid) async {
+  // Unpaid payments of this vendor for this stall, split by move-out date:
+  // Rent is paid after each month of use (due Jan 5 covers Dec 5 - Jan 5).
+  //   owed     = that month started BEFORE the move-out date (pay first)
+  //   upcoming = it had not started yet (cancelled on approval)
+  Future<
+      ({
+        List<DocumentReference<Map<String, dynamic>>> owed,
+        List<DocumentReference<Map<String, dynamic>>> upcoming,
+      })> _unpaidPayments(Map<String, dynamic> request) async {
     final result = await _db
         .collection('payments')
-        .where('vendorUid', isEqualTo: vendorUid)
+        .where('vendorUid', isEqualTo: request['vendorUid'])
         .get();
-    return result.docs.where((d) {
-      final status = (d.data()['status'] ?? 'Unpaid').toString().toLowerCase();
-      return status != 'paid' && status != 'voided';
-    }).length;
+
+    DateTime dateOnly(Timestamp t) {
+      final d = t.toDate();
+      return DateTime(d.year, d.month, d.day);
+    }
+
+    final moveOut = request['moveOutDate'];
+    final owed = <DocumentReference<Map<String, dynamic>>>[];
+    final upcoming = <DocumentReference<Map<String, dynamic>>>[];
+
+    for (final doc in result.docs) {
+      final d = doc.data();
+      final status = (d['status'] ?? 'Unpaid').toString().toLowerCase();
+      if (status == 'paid' || status == 'voided') continue;
+      if ((d['stallId'] ?? '').toString() != request['stallId']) continue;
+
+      final due = d['dueDate'];
+      DateTime? periodStart;
+      if (due is Timestamp) {
+        final end = dateOnly(due);
+        periodStart = DateTime(end.year, end.month - 1, end.day);
+      }
+
+      if (periodStart != null &&
+          moveOut is Timestamp &&
+          !periodStart.isBefore(dateOnly(moveOut))) {
+        upcoming.add(doc.reference);
+      } else {
+        owed.add(doc.reference);
+      }
+    }
+
+    return (owed: owed, upcoming: upcoming);
   }
 
   Future<void> _approve(
       BuildContext context, QueryDocumentSnapshot<Map<String, dynamic>> req) async {
     try {
       final data = req.data();
-      final unpaid = await _unpaidCount(data['vendorUid']);
+      final payments = await _unpaidPayments(data);
+      final unpaid = payments.owed.length;
       if (unpaid > 0) {
         if (context.mounted) {
           _snack(context, 'Cannot approve: $unpaid unpaid payment(s).');
@@ -245,6 +283,10 @@ class AdminMoveOutPage extends StatelessWidget {
           'pendingVendorName': FieldValue.delete(),
           'pendingRequestId': FieldValue.delete(),
         });
+        // Cancel payments that are not owed because the vendor is leaving.
+        for (final payment in payments.upcoming) {
+          tx.update(payment, {'status': 'Voided'});
+        }
         tx.update(req.reference, {
           'status': 'approved',
           'processedAt': FieldValue.serverTimestamp(),
@@ -353,7 +395,8 @@ class AdminMoveOutPage extends StatelessWidget {
                       Text('Move-out date: ${_date(data['moveOutDate'])}'),
                       Text('Reason: ${data['reason']}'),
                       FutureBuilder<int>(
-                        future: _unpaidCount(data['vendorUid']),
+                        future: _unpaidPayments(data)
+                            .then((p) => p.owed.length),
                         builder: (_, s) => Text(s.hasData
                             ? 'Unpaid payments: ${s.data}'
                             : 'Checking payments...'),

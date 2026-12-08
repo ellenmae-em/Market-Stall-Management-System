@@ -70,6 +70,16 @@ const List<String> businessTypes = [
   'Other',
 ];
 
+// Natural order: A1, A2 ... A10, B1 ... C1, C2, C3
+int compareStallIds(String a, String b) {
+  final la = a.isEmpty ? '' : a[0];
+  final lb = b.isEmpty ? '' : b[0];
+  if (la != lb) return la.compareTo(lb);
+  final na = int.tryParse(a.length > 1 ? a.substring(1) : '') ?? 0;
+  final nb = int.tryParse(b.length > 1 ? b.substring(1) : '') ?? 0;
+  return na.compareTo(nb);
+}
+
 // ============================================================
 // VENDOR DASHBOARD
 // ============================================================
@@ -93,6 +103,8 @@ class _VendorDashboardState extends State<VendorDashboard> {
 
   final businessController = TextEditingController();
   final noteController = TextEditingController();
+  final productsController = TextEditingController();
+  bool agreedToRules = false;
 
   final List<String> pageNames = [
     'Dashboard',
@@ -139,6 +151,7 @@ class _VendorDashboardState extends State<VendorDashboard> {
   void dispose() {
     businessController.dispose();
     noteController.dispose();
+    productsController.dispose();
     super.dispose();
   }
 
@@ -240,7 +253,7 @@ class _VendorDashboardState extends State<VendorDashboard> {
   // ============================================================
 
   // Page title with an optional X (close) button on the top right.
-  // If onClose is null, no X is shown (used by the Dashboard page).
+  // If onClose is null, no X is shown (menu pages have no X).
   Widget heading(
     String title,
     String description, {
@@ -769,11 +782,8 @@ class _VendorDashboardState extends State<VendorDashboard> {
             .toList();
         final hasStall = myStalls.isNotEmpty;
 
-        final sorted = [...docs]..sort((a, b) {
-            final ai = initialStalls.indexWhere((s) => s.id == a.id);
-            final bi = initialStalls.indexWhere((s) => s.id == b.id);
-            return ai.compareTo(bi);
-          });
+        // Sort by stall number, including stalls added by the admin.
+        final sorted = [...docs]..sort((a, b) => compareStallIds(a.id, b.id));
 
         return ListView(
           padding: const EdgeInsets.all(22),
@@ -781,7 +791,6 @@ class _VendorDashboardState extends State<VendorDashboard> {
             heading(
               'Open Stalls',
               'Choose a space that fits your business.',
-              onClose: () => changePage(0),
             ),
             if (hasStall)
               Padding(
@@ -1030,6 +1039,8 @@ class _VendorDashboardState extends State<VendorDashboard> {
           businessTypes.contains(savedType) ? savedType : null;
 
       noteController.clear();
+      productsController.clear();
+      agreedToRules = false;
 
       if (!mounted) return;
 
@@ -1155,6 +1166,20 @@ class _VendorDashboardState extends State<VendorDashboard> {
     );
   }
 
+  // A vendor can only request a stall in the section that matches the
+  // business type. "Other" can request any stall; the admin reviews it.
+  bool typeMatchesStall(String type, Map<String, dynamic> stall) {
+    final section = stall['section']?.toString() ?? '';
+    return type.isEmpty ||
+        type == 'Other' ||
+        section.isEmpty ||
+        type == section;
+  }
+
+  String mismatchMessage(Map<String, dynamic> stall) =>
+      'Stall ${stall['id']} is for ${stall['section']}. '
+      'Please choose a stall that matches your business type.';
+
   Widget requestFormCard(Map<String, dynamic> stall) {
     return whiteCard(
       padding: const EdgeInsets.all(22),
@@ -1231,6 +1256,26 @@ class _VendorDashboardState extends State<VendorDashboard> {
                   },
           ),
 
+          // SECTION MISMATCH WARNING
+          if (!typeMatchesStall(selectedBusinessType ?? '', stall)) ...[
+            const SizedBox(height: 8),
+            Text(
+              mismatchMessage(stall),
+              style: const TextStyle(color: marketRed, fontSize: 12),
+            ),
+          ],
+
+          const SizedBox(height: 15),
+          const Text(
+            'Products to sell',
+            style: TextStyle(fontWeight: FontWeight.w600, fontSize: 12),
+          ),
+          const SizedBox(height: 7),
+          TextField(
+            controller: productsController,
+            decoration: formDecoration(''),
+          ),
+
           const SizedBox(height: 15),
           const Text(
             'Optional note',
@@ -1244,35 +1289,87 @@ class _VendorDashboardState extends State<VendorDashboard> {
               'Tell Admin anything helpful about your stall choice.',
             ),
           ),
-          const SizedBox(height: 18),
-          if (submitting)
-            const Center(
-              child: CircularProgressIndicator(color: marketOrange),
-            )
-          else
-            Wrap(
-              spacing: 14,
-              runSpacing: 10,
+          const SizedBox(height: 16),
+
+          // PAYMENT NOTICE
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(13),
+            decoration: BoxDecoration(
+              color: const Color(0xFFFFF0DF),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Row(
               children: [
-                primaryButton(
-                  label: 'Send Request',
-                  icon: Icons.arrow_forward_rounded,
-                  onPressed: () => submitStallRequest(stall),
-                ),
-                TextButton(
-                  onPressed: () {
-                    setState(() => selectedStall = null);
-                  },
-                  child: const Text(
-                    'Go back',
-                    style: TextStyle(
-                      color: marketDark,
-                      fontWeight: FontWeight.bold,
+                const Icon(Icons.payments_outlined, color: marketOrange),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    '₱${stall['price'] ?? 0}/month. First payment is due one '
+                    'month after your request is approved.',
+                    style: const TextStyle(
+                      color: marketText,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      height: 1.4,
                     ),
                   ),
                 ),
               ],
             ),
+          ),
+          const SizedBox(height: 8),
+
+          // AGREEMENT
+          CheckboxListTile(
+            value: agreedToRules,
+            onChanged: submitting
+                ? null
+                : (value) => setState(() => agreedToRules = value ?? false),
+            activeColor: marketOrange,
+            contentPadding: EdgeInsets.zero,
+            controlAffinity: ListTileControlAffinity.leading,
+            title: const Text(
+              'I agree to pay monthly and follow market rules.',
+              style: TextStyle(fontSize: 13, color: marketText),
+            ),
+          ),
+          const SizedBox(height: 12),
+
+          // BUTTONS (full width)
+          if (submitting)
+            const Center(
+              child: CircularProgressIndicator(color: marketOrange),
+            )
+          else ...[
+            SizedBox(
+              width: double.infinity,
+              child: primaryButton(
+                label: 'Send Request',
+                icon: Icons.arrow_forward_rounded,
+                onPressed: (agreedToRules &&
+                        typeMatchesStall(selectedBusinessType ?? '', stall))
+                    ? () => confirmStallRequest(stall)
+                    : null,
+              ),
+            ),
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: TextButton(
+                onPressed: () {
+                  setState(() => selectedStall = null);
+                },
+                child: const Text(
+                  'Go back',
+                  style: TextStyle(
+                    color: marketDark,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -1298,6 +1395,69 @@ class _VendorDashboardState extends State<VendorDashboard> {
         borderSide: const BorderSide(color: marketOrange, width: 1.5),
       ),
     );
+  }
+
+  // ============================================================
+  // CHECK THE FORM, THEN ASK BEFORE SENDING
+  // ============================================================
+
+  Future<void> confirmStallRequest(Map<String, dynamic> stall) async {
+    final type = selectedBusinessType ?? '';
+
+    if (businessController.text.trim().isEmpty) {
+      showMessage('Please enter your business name.', error: true);
+      return;
+    }
+
+    if (type.isEmpty) {
+      showMessage('Please select your business type.', error: true);
+      return;
+    }
+
+    if (!typeMatchesStall(type, stall)) {
+      showMessage(mismatchMessage(stall), error: true);
+      return;
+    }
+
+    if (productsController.text.trim().isEmpty) {
+      showMessage('Please enter the products you will sell.', error: true);
+      return;
+    }
+
+    if (!agreedToRules) {
+      showMessage('Please agree to the market rules.', error: true);
+      return;
+    }
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('Send request for Stall ${stall['id']}?'),
+        content: Text(
+          '₱${stall['price'] ?? 0}/month. First payment is due one month '
+          'after your request is approved.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            style: TextButton.styleFrom(foregroundColor: marketOrange),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: marketOrange,
+              foregroundColor: Colors.white,
+            ),
+            child: const Text('Send'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed == true) {
+      await submitStallRequest(stall);
+    }
   }
 
   // ============================================================
@@ -1389,6 +1549,8 @@ class _VendorDashboardState extends State<VendorDashboard> {
           'email': user.email ?? '',
           'business': business,
           'businessType': businessType,
+          'products': productsController.text.trim(),
+          'agreedToRules': true,
           'stallId': stallId,
           'section': stallData['section'] ?? '',
           'date': now,
@@ -1469,7 +1631,6 @@ class _VendorDashboardState extends State<VendorDashboard> {
             heading(
               'My Requests',
               'See the stalls you have asked for.',
-              onClose: () => changePage(0),
             ),
             if (requests.isEmpty)
               emptyState(
@@ -1508,6 +1669,7 @@ class _VendorDashboardState extends State<VendorDashboard> {
                       ),
                       detailLine('Business', data['business']),
                       detailLine('Business Type', data['businessType']),
+                      detailLine('Products', data['products']),
                       if ((data['note'] ?? '').toString().isNotEmpty)
                         detailLine('Your Note', data['note']),
                       if ((data['rejectReason'] ?? '').toString().isNotEmpty)
@@ -1553,7 +1715,6 @@ class _VendorDashboardState extends State<VendorDashboard> {
               heading(
                 'My Stall',
                 'Your assigned market space will appear here.',
-                onClose: () => changePage(0),
               ),
               emptyState(
                 title: 'No stall yet',
@@ -1574,7 +1735,6 @@ class _VendorDashboardState extends State<VendorDashboard> {
             heading(
               'My Stall',
               'Your assigned market space.',
-              onClose: () => changePage(0),
             ),
             whiteCard(
               child: Column(
@@ -1655,7 +1815,6 @@ class _VendorDashboardState extends State<VendorDashboard> {
             heading(
               'Profile',
               'Keep your contact and business details available.',
-              onClose: () => changePage(0),
             ),
             whiteCard(
               child: Column(
@@ -1965,7 +2124,6 @@ class _VendorDashboardState extends State<VendorDashboard> {
             heading(
               'Payments',
               'Your monthly rent and payment history.',
-              onClose: () => changePage(0),
             ),
             StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
               stream:
